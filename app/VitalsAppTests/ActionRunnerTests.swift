@@ -54,9 +54,9 @@ final class ActionRunnerTests: XCTestCase {
     }
 
     func testNonZeroExitErrorIncludesTheCommandOutput() {
-        let message = ActionRunnerError.nonZeroExit("no runaway processes found").message
+        let message = ActionRunnerError.nonZeroExit("no orphaned ACP agents found").message
         XCTAssertFalse(message.contains("nonZeroExit"))
-        XCTAssertTrue(message.contains("no runaway processes found"))
+        XCTAssertTrue(message.contains("no orphaned ACP agents found"))
     }
 
     /// A non-empty exit output is the whole diagnosis; falling back to a
@@ -90,11 +90,17 @@ final class ActionRunnerTests: XCTestCase {
         XCTAssertEqual(candidates.count, Set(candidates).count, "got: \(candidates)")
     }
 
-    func testPruneDockerImagesIsRunnable() {
-        XCTAssertTrue(ActionRunner.runnableActions.contains("prune_docker_images"))
+    /// Removed from the CLI along with the rules that suggested them.
+    func testRemovedActionsAreNoLongerRunnable() {
+        XCTAssertFalse(ActionRunner.runnableActions.contains("prune_docker_images"))
+        XCTAssertFalse(ActionRunner.runnableActions.contains("kill_runaway_processes"))
     }
 
-    func testKillRunawayProcessesIsRunnable() {
-        XCTAssertTrue(ActionRunner.runnableActions.contains("kill_runaway_processes"))
+    /// Actions that need a target are only offered on a group, where the
+    /// target is known.
+    func testTargetedActionsAreNotRunnableFromACheck() {
+        for action in ["stop_project", "kill_session", "quit_app"] {
+            XCTAssertFalse(ActionRunner.runnableActions.contains(action), action)
+        }
     }
 }
