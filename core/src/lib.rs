@@ -1,13 +1,15 @@
-//! vitals-core: probes, parsing and rule engine backing the `vitals` CLI.
+//! vitals-core: probes, grouping, history and rules behind the `vitals`
+//! CLI and the menubar app.
 //!
-//! macOS-only. See the project's concept document (§4–§7) for the data
-//! sources this crate reads and the parsing pitfalls each probe must guard
-//! against.
+//! macOS-only at runtime: probes shell out to `top`, `ps`, `sysctl`,
+//! `vm_stat`, `tmutil`, `ddev` and `docker`.
 
 pub mod actions;
 pub mod classify;
 pub mod config;
 pub mod error;
+pub mod groups;
+pub mod history;
 pub mod probes;
 pub mod report;
 pub mod rules;

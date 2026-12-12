@@ -4,10 +4,14 @@ use std::process::ExitCode;
 use clap::Parser;
 use vitals_core::actions::Action;
 use vitals_core::config::Config;
-use vitals_core::probes::processes::ProcessEntry;
-use vitals_core::types::{Finding, Severity, VitalsReport};
+use vitals_core::report::Mode;
+use vitals_core::types::{Finding, Group, PostMortem, PressureLevel, Severity, VitalsReport};
 
-/// Vital signs of your local dev stack.
+const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+/// Changes smaller than this read as "steady" rather than as noise.
+const STEADY_BYTES: i64 = 50 * 1024 * 1024;
+
+/// What is eating your Mac's memory right now, and is it growing?
 #[derive(Parser)]
 #[command(name = "vitals", version, about)]
 struct Cli {
@@ -19,13 +23,17 @@ struct Cli {
     #[arg(long)]
     no_color: bool,
 
-    /// Apply a remediation action: poweroff, stop_project, stop_backup,
-    /// add_exclusions, kill_orphaned_agents, kill_runaway_processes,
-    /// kill_session, prune_docker_images
+    /// Show what grew in the 10 minutes before the last unclean shutdown
+    /// the menubar app detected
+    #[arg(long, conflicts_with = "fix")]
+    last: bool,
+
+    /// Apply an action: poweroff, stop_project, stop_backup,
+    /// add_exclusions, kill_orphaned_agents, kill_session, quit_app
     #[arg(long, value_name = "ACTION")]
     fix: Option<String>,
 
-    /// Target for actions that need one (a DDEV project name or a PID)
+    /// Target for actions that need one (a DDEV project, a PID, an app)
     #[arg(long, value_name = "VALUE")]
     target: Option<String>,
 
@@ -52,20 +60,28 @@ fn main() -> ExitCode {
     };
 
     if let Some(action_name) = &cli.fix {
-        return run_fix(
-            action_name,
-            cli.target.as_deref(),
-            cli.dry_run,
-            cli.yes,
-            &config,
-            cli.json,
-            use_color,
-        );
+        return run_fix(action_name, &cli, &config, use_color);
     }
 
-    match vitals_core::report::collect(&config) {
-        Ok((mut report, processes)) => {
-            report.findings = vitals_core::rules::evaluate(&report, &processes, &config);
+    let history_path = vitals_core::history::default_path().ok();
+
+    if cli.last {
+        let incident = history_path
+            .as_deref()
+            .and_then(vitals_core::history::last_incident);
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::to_string(&incident).expect("PostMortem always serializes")
+            );
+        } else {
+            print!("{}", format_incident(incident.as_ref()));
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    match vitals_core::report::collect(&config, Mode::Detailed, history_path.as_deref()) {
+        Ok(report) => {
             if cli.json {
                 println!(
                     "{}",
@@ -83,36 +99,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_fix(
-    action_name: &str,
-    target: Option<&str>,
-    dry_run: bool,
-    yes: bool,
-    config: &Config,
-    json: bool,
-    use_color: bool,
-) -> ExitCode {
-    let needs_process_snapshot =
-        action_name == "kill_orphaned_agents" || action_name == "kill_runaway_processes";
-    let (report, processes) = if needs_process_snapshot {
-        match vitals_core::report::collect(config) {
-            Ok((report, processes)) => (Some(report), Some(processes)),
-            Err(err) => {
-                report_error(&err, json, use_color);
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        (None, None)
-    };
-
-    let action = match build_action(
-        action_name,
-        target,
-        report.as_ref(),
-        processes.as_deref(),
-        config,
-    ) {
+fn run_fix(action_name: &str, cli: &Cli, config: &Config, use_color: bool) -> ExitCode {
+    let action = match build_action(action_name, cli.target.as_deref(), config, || {
+        vitals_core::report::orphaned_acp_agent_pids(config).map_err(|err| err.to_string())
+    }) {
         Ok(action) => action,
         Err(message) => {
             eprintln!("vitals: {message}");
@@ -120,12 +110,12 @@ fn run_fix(
         }
     };
 
-    if dry_run {
+    if cli.dry_run {
         println!("Would run: {}", action.describe());
         return ExitCode::SUCCESS;
     }
 
-    if needs_confirmation(yes, config.actions.require_confirmation) && !confirm(&action) {
+    if needs_confirmation(cli.yes, config.actions.require_confirmation) && !confirm(&action) {
         println!("Aborted.");
         return ExitCode::SUCCESS;
     }
@@ -136,7 +126,7 @@ fn run_fix(
             ExitCode::SUCCESS
         }
         Err(err) => {
-            report_error(&err, json, use_color);
+            report_error(&err, cli.json, use_color);
             ExitCode::FAILURE
         }
     }
@@ -156,16 +146,14 @@ fn confirm(action: &Action) -> bool {
     matches!(input.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
-/// `report`/`processes` are only needed by `kill_orphaned_agents`/
-/// `kill_runaway_processes` — callers should skip the (expensive,
-/// DDEV-touching) `collect()` call entirely for every other action rather
-/// than fetch a report that will go unused.
+/// `orphaned_pids` is only called for `kill_orphaned_agents`, which must
+/// re-find the PIDs at the moment it runs rather than trust a report
+/// that may be minutes old.
 fn build_action(
     name: &str,
     target: Option<&str>,
-    report: Option<&VitalsReport>,
-    processes: Option<&[ProcessEntry]>,
     config: &Config,
+    orphaned_pids: impl FnOnce() -> Result<Vec<u32>, String>,
 ) -> Result<Action, String> {
     match name {
         "poweroff" => Ok(Action::Poweroff),
@@ -181,32 +169,11 @@ fn build_action(
             ))
         }
         "kill_orphaned_agents" => {
-            let report =
-                report.ok_or("internal error: no report collected for kill_orphaned_agents")?;
-            let pids: Vec<u32> = report
-                .processes
-                .acp_agents
-                .iter()
-                .filter(|agent| agent.orphaned)
-                .map(|agent| agent.pid)
-                .collect();
+            let pids = orphaned_pids()?;
             if pids.is_empty() {
                 return Err("no orphaned ACP agents found".to_string());
             }
             Ok(Action::KillOrphanedAgents(pids))
-        }
-        "kill_runaway_processes" => {
-            let processes = processes
-                .ok_or("internal error: no process list collected for kill_runaway_processes")?;
-            let pids: Vec<u32> = processes
-                .iter()
-                .filter(|process| vitals_core::rules::is_runaway(process, config))
-                .map(|process| process.pid)
-                .collect();
-            if pids.is_empty() {
-                return Err("no runaway processes found".to_string());
-            }
-            Ok(Action::KillRunawayProcesses(pids))
         }
         "stop_project" => {
             let name = target.ok_or("`stop_project` requires --target <project-name>")?;
@@ -219,7 +186,10 @@ fn build_action(
                 .map_err(|_| format!("`{pid}` is not a valid PID"))?;
             Ok(Action::KillSession(pid))
         }
-        "prune_docker_images" => Ok(Action::PruneDockerImages),
+        "quit_app" => {
+            let app = target.ok_or("`quit_app` requires --target <app-name>")?;
+            Action::quit_app(app)
+        }
         other => Err(format!(
             "unknown action `{other}` (expected one of: {})",
             vitals_core::actions::ACTION_NAMES.join(", ")
@@ -227,6 +197,7 @@ fn build_action(
     }
 }
 
+/// Only alerts count: checks are advisory by design.
 fn exit_code_for(findings: &[Finding]) -> u8 {
     match findings.iter().map(|f| f.severity).max() {
         Some(Severity::Critical) => 2,
@@ -236,102 +207,162 @@ fn exit_code_for(findings: &[Finding]) -> u8 {
 }
 
 fn format_tty(report: &VitalsReport, use_color: bool) -> String {
-    let mut out = String::new();
-    let system = &report.system;
-
-    out.push_str(&format!(
-        "load     {:.2} {:.2} {:.2}  ({}P {}E, {} total)\n",
-        system.load.m1,
-        system.load.m5,
-        system.load.m15,
-        system.cores.performance,
-        system.cores.efficiency,
-        system.cores.total,
-    ));
-    out.push_str(&format!(
-        "memory   {:?}, {}% free, {:.1} GB compressed, {} pageouts\n",
-        system.memory.pressure_level,
-        system.memory.free_percent,
-        system.memory.compressor_bytes as f64 / 1024.0 / 1024.0 / 1024.0,
-        system.memory.pageouts,
-    ));
-    out.push_str(&format!(
-        "swap     {:.1} GB used\n",
-        system.memory.swap_used_bytes as f64 / 1024.0 / 1024.0 / 1024.0,
-    ));
-    out.push_str(&format!("uptime   {}s\n", system.uptime_seconds));
-
-    out.push_str(&format!(
-        "\ntime machine   {}\n",
-        if report.time_machine.running {
-            format!(
-                "running ({})",
-                report
-                    .time_machine
-                    .phase
-                    .as_deref()
-                    .unwrap_or("unknown phase")
-            )
+    let paint = |code: &str, text: &str| {
+        if use_color {
+            format!("\x1b[{code}m{text}\x1b[0m")
         } else {
-            "idle".to_string()
+            text.to_string()
         }
-    ));
+    };
+    let memory = &report.memory;
+    let mut out = String::new();
+
+    let color = match memory.pressure_level {
+        PressureLevel::Normal => "32",
+        PressureLevel::Warn => "33",
+        PressureLevel::Critical => "31",
+    };
+    let pressure = paint(color, pressure_label(memory.pressure_level));
     out.push_str(&format!(
-        "ddev           {} running, {} stopped, {} paused, {} problem(s)\n",
-        report.ddev.running.len(),
-        report.ddev.stopped_count,
-        report.ddev.paused_count,
-        report.ddev.problems.len(),
-    ));
-    let unmanaged_containers = report
-        .docker
-        .containers
-        .iter()
-        .filter(|c| !c.ddev_managed)
-        .count();
-    out.push_str(&format!(
-        "docker         {} container(s) ({} unmanaged)\n",
-        report.docker.containers.len(),
-        unmanaged_containers,
-    ));
-    out.push_str(&format!(
-        "processes      {} claude session(s), {} acp agent(s), orbstack {}\n",
-        report.processes.claude_sessions.len(),
-        report.processes.acp_agents.len(),
-        if report.processes.orbstack.is_some() {
-            "running"
-        } else {
-            "not running"
-        },
+        "Memory pressure {pressure} · {} of {} used · swap {}\n\n",
+        gb(memory.used_bytes as i64),
+        gb(memory.total_bytes as i64),
+        gb(memory.swap_used_bytes as i64),
     ));
 
-    out.push('\n');
-    if report.findings.is_empty() {
-        out.push_str("No findings — all vital signs normal.\n");
-    } else {
-        out.push_str("Findings:\n");
+    let width = report
+        .groups
+        .iter()
+        .map(|g| g.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let growth_header =
+        if report.history_seconds as i64 >= vitals_core::history::MIN_GROWTH_BASIS_SECONDS {
+            format!("last {} min", report.history_seconds.div_ceil(60))
+        } else {
+            "growth".to_string()
+        };
+    out.push_str(&format!(
+        "  {:width$}  {:>8}  {:>10}\n",
+        "", "memory", growth_header,
+    ));
+    for group in &report.groups {
+        let growth = format_growth(group.growth_bytes);
+        let growth = if group.growth_bytes.unwrap_or(0) >= STEADY_BYTES {
+            paint("33", &format!("{growth:>10}"))
+        } else {
+            format!("{growth:>10}")
+        };
+        out.push_str(&format!(
+            "  {:width$}  {:>8}  {growth}{}\n",
+            group.name,
+            gb(group.footprint_bytes as i64),
+            action_hint(group),
+        ));
+    }
+    if report.history_seconds < vitals_core::history::MIN_GROWTH_BASIS_SECONDS as u64 {
+        out.push_str("\n  Growth appears once a minute of history is recorded.\n");
+    }
+
+    if !report.findings.is_empty() {
+        out.push_str("\nAlerts\n");
         for finding in &report.findings {
-            let severity = format!("{:?}", finding.severity).to_lowercase();
-            let tag = if use_color {
-                match finding.severity {
-                    Severity::Critical => format!("\x1b[31m{severity}\x1b[0m"),
-                    Severity::Warn => format!("\x1b[33m{severity}\x1b[0m"),
-                    Severity::Info => format!("\x1b[36m{severity}\x1b[0m"),
-                }
-            } else {
-                severity
+            let mark = match finding.severity {
+                Severity::Critical => paint("31", "!!"),
+                _ => paint("33", "! "),
             };
-            out.push_str(&format!(
-                "  [{tag}] {}: {}\n",
-                finding.rule, finding.message
-            ));
-            if !finding.actions.is_empty() {
-                out.push_str(&format!("    actions: {}\n", finding.actions.join(", ")));
+            out.push_str(&format!("  {mark} {}\n", finding.message));
+        }
+    }
+
+    if let Some(checks) = report.checks.as_ref().filter(|c| !c.is_empty()) {
+        out.push_str("\nChecks\n");
+        for check in checks {
+            out.push_str(&format!("  · {}", check.message));
+            if let Some(action) = check.actions.first() {
+                out.push_str(&format!("  → vitals --fix {action}"));
             }
+            out.push('\n');
         }
     }
 
     out
+}
+
+fn action_hint(group: &Group) -> String {
+    match &group.action {
+        Some(action) => {
+            let target = action
+                .target
+                .as_deref()
+                .map(|t| format!(" --target {}", shell_quote(t)))
+                .unwrap_or_default();
+            format!("  → vitals --fix {}{target}", action.action)
+        }
+        None => String::new(),
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    if value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn format_incident(incident: Option<&PostMortem>) -> String {
+    let Some(incident) = incident else {
+        return "No unclean shutdown recorded. The menubar app records sessions; \
+                the CLI alone can't tell a freeze from a normal quit.\n"
+            .to_string();
+    };
+    let mut out = format!(
+        "Last unclean shutdown: {} (memory pressure {})\n",
+        incident.ended_at,
+        pressure_label(incident.pressure_level)
+    );
+    if incident.grew.is_empty() {
+        out.push_str("Nothing grew in the minutes before.\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "Grew in the {} min before:\n",
+        incident.window_seconds.div_ceil(60)
+    ));
+    for growth in &incident.grew {
+        out.push_str(&format!(
+            "  {:<24} {:>9}  now {}\n",
+            growth.name,
+            format_growth(Some(growth.growth_bytes)),
+            gb(growth.footprint_bytes as i64)
+        ));
+    }
+    out
+}
+
+fn pressure_label(level: PressureLevel) -> &'static str {
+    match level {
+        PressureLevel::Normal => "normal",
+        PressureLevel::Warn => "warning",
+        PressureLevel::Critical => "critical",
+    }
+}
+
+fn format_growth(growth: Option<i64>) -> String {
+    match growth {
+        None => "–".to_string(),
+        Some(bytes) if bytes.abs() < STEADY_BYTES => "steady".to_string(),
+        Some(bytes) if bytes > 0 => format!("+{}", gb(bytes)),
+        Some(bytes) => format!("−{}", gb(-bytes)),
+    }
+}
+
+fn gb(bytes: i64) -> String {
+    format!("{:.1} GB", bytes as f64 / GB)
 }
 
 fn report_error(err: &vitals_core::VitalsError, json: bool, use_color: bool) {
@@ -348,11 +379,13 @@ fn report_error(err: &vitals_core::VitalsError, json: bool, use_color: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vitals_core::config::Config;
-    use vitals_core::types::{
-        AcpAgent, CoreCount, CpuUsage, DdevInfo, DockerInfo, LoadAverage, MemoryInfo,
-        PressureLevel, ProcessesInfo, SystemInfo, TimeMachineInfo,
-    };
+    use vitals_core::types::{GroupAction, GroupGrowth, GroupKind, MemoryInfo};
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn no_pids() -> Result<Vec<u32>, String> {
+        panic!("only kill_orphaned_agents may look up PIDs")
+    }
 
     #[test]
     fn needs_confirmation_when_config_requires_it_and_yes_not_passed() {
@@ -369,294 +402,211 @@ mod tests {
         assert!(!needs_confirmation(false, false));
     }
 
-    fn sample_report(findings: Vec<Finding>) -> VitalsReport {
-        VitalsReport {
-            schema_version: 1,
-            timestamp: "2026-08-12T09:52:00Z".to_string(),
-            system: SystemInfo {
-                uptime_seconds: 1_204_140,
-                load: LoadAverage {
-                    m1: 3.27,
-                    m5: 10.78,
-                    m15: 9.82,
-                },
-                cores: CoreCount {
-                    performance: 10,
-                    efficiency: 4,
-                    total: 14,
-                },
-                memory: MemoryInfo {
-                    pressure_level: PressureLevel::Normal,
-                    free_percent: 36,
-                    used_percent: 64,
-                    page_size_bytes: 16384,
-                    compressor_bytes: 10_905_550_848,
-                    swap_used_bytes: 21_690_548_224,
-                    pageouts: 7_301_205,
-                },
-                cpu: CpuUsage::default(),
-            },
-            time_machine: TimeMachineInfo {
-                running: false,
-                phase: None,
-                changed_item_count: None,
-                exclusions: Vec::new(),
-            },
-            ddev: DdevInfo::default(),
-            docker: DockerInfo::default(),
-            processes: ProcessesInfo::default(),
-            findings,
-        }
-    }
-
     fn finding(rule: &str, severity: Severity) -> Finding {
         Finding {
             rule: rule.to_string(),
             severity,
-            message: format!("{rule} fired"),
-            actions: vec!["some_action".to_string()],
+            message: format!("{rule} message"),
+            actions: Vec::new(),
+            group: None,
+        }
+    }
+
+    fn sample_report(groups: Vec<Group>, findings: Vec<Finding>) -> VitalsReport {
+        VitalsReport {
+            schema_version: vitals_core::types::SCHEMA_VERSION,
+            timestamp: "2026-12-12T18:00:00Z".to_string(),
+            detailed: true,
+            memory: MemoryInfo {
+                pressure_level: PressureLevel::Warn,
+                total_bytes: 24 * GIB,
+                used_bytes: 21 * GIB,
+                compressor_bytes: 4 * GIB,
+                swap_used_bytes: 3 * GIB,
+            },
+            groups,
+            history_seconds: 600,
+            findings,
+            checks: Some(vec![Finding {
+                actions: vec!["add_exclusions".to_string()],
+                ..finding("backup_paths_not_excluded", Severity::Info)
+            }]),
+        }
+    }
+
+    fn group(name: &str, bytes: u64, growth: Option<i64>, action: Option<GroupAction>) -> Group {
+        Group {
+            id: format!("app:{name}"),
+            kind: GroupKind::App,
+            name: name.to_string(),
+            detail: None,
+            footprint_bytes: bytes,
+            growth_bytes: growth,
+            process_count: 1,
+            action,
+            parts: Vec::new(),
         }
     }
 
     #[test]
-    fn exit_code_is_zero_with_no_findings() {
+    fn exit_code_is_zero_with_no_alerts() {
         assert_eq!(exit_code_for(&[]), 0);
     }
 
     #[test]
-    fn exit_code_is_zero_with_only_info_findings() {
-        assert_eq!(
-            exit_code_for(&[finding("uptime_ballast", Severity::Info)]),
-            0
-        );
-    }
-
-    #[test]
     fn exit_code_is_one_with_a_warning() {
-        assert_eq!(
-            exit_code_for(&[finding("mutagen_active", Severity::Warn)]),
-            1
-        );
+        assert_eq!(exit_code_for(&[finding("group_growth", Severity::Warn)]), 1);
     }
 
     #[test]
     fn exit_code_is_two_with_a_critical_finding() {
-        assert_eq!(
-            exit_code_for(&[
-                finding("mutagen_active", Severity::Warn),
-                finding("container_load", Severity::Critical),
-            ]),
-            2
-        );
-    }
-
-    #[test]
-    fn formats_tty_report_with_vitals() {
-        let text = format_tty(&sample_report(Vec::new()), false);
-        assert!(text.contains("3.27"));
-        assert!(text.contains("10P"));
-        assert!(text.contains("4E"));
-        assert!(text.contains("1204140"));
-        assert!(text.contains("36"));
-        assert!(text.to_lowercase().contains("no findings"));
-    }
-
-    #[test]
-    fn formats_tty_report_with_docker_containers() {
-        let mut report = sample_report(Vec::new());
-        report.docker.containers = vec![
-            vitals_core::types::DockerContainer {
-                id: "abc".to_string(),
-                name: "ddev-witte-web".to_string(),
-                image: "ddev/ddev-webserver".to_string(),
-                cpu_percent: 0.1,
-                mem_bytes: 0,
-                ddev_managed: true,
-                ddev_project: Some("witte".to_string()),
-                compose_project: Some("ddev-witte".to_string()),
-            },
-            vitals_core::types::DockerContainer {
-                id: "def".to_string(),
-                name: "verdi-middleware-postgres-1".to_string(),
-                image: "postgres:17".to_string(),
-                cpu_percent: 0.0,
-                mem_bytes: 0,
-                ddev_managed: false,
-                ddev_project: None,
-                compose_project: Some("verdi-middleware".to_string()),
-            },
+        let findings = vec![
+            finding("group_growth", Severity::Warn),
+            finding("memory_pressure", Severity::Critical),
         ];
-        let text = format_tty(&report, false);
-        assert!(text.contains("2 container(s)"));
-        assert!(text.contains("1 unmanaged"));
+        assert_eq!(exit_code_for(&findings), 2);
     }
 
     #[test]
-    fn formats_tty_report_with_findings() {
-        let text = format_tty(
-            &sample_report(vec![finding("container_load", Severity::Critical)]),
-            false,
+    fn tty_report_lists_groups_with_growth_and_the_fix_command() {
+        let quit = GroupAction {
+            action: "quit_app".to_string(),
+            target: Some("Google Drive".to_string()),
+            label: "Quit".to_string(),
+        };
+        let report = sample_report(
+            vec![
+                group("PhpStorm", 5 * GIB, Some(5 * GIB as i64 / 2), None),
+                group("Google Drive", GIB, Some(0), Some(quit)),
+                group("Slack", GIB, None, None),
+            ],
+            vec![finding("group_growth", Severity::Warn)],
         );
-        assert!(text.contains("container_load"));
-        assert!(text.contains("critical"));
-        assert!(text.contains("some_action"));
+        let out = format_tty(&report, false);
+
+        assert!(out.starts_with("Memory pressure warning · 21.0 GB of 24.0 GB used · swap 3.0 GB"));
+        assert!(out.contains("last 10 min"));
+        assert!(out.contains("  PhpStorm        5.0 GB     +2.5 GB\n"));
+        assert!(out.contains("steady  → vitals --fix quit_app --target 'Google Drive'"));
+        assert!(out.contains("  Slack           1.0 GB           –\n"));
+        assert!(out.contains("Alerts\n  !  group_growth message"));
+        assert!(out.contains("· backup_paths_not_excluded message  → vitals --fix add_exclusions"));
     }
 
     #[test]
-    fn build_action_poweroff_needs_no_target_or_report() {
-        let config = Config::default();
+    fn tty_report_explains_missing_growth_without_history() {
+        let mut report = sample_report(vec![group("PhpStorm", GIB, None, None)], Vec::new());
+        report.history_seconds = 0;
+        assert!(format_tty(&report, false).contains("once a minute of history is recorded"));
+    }
+
+    #[test]
+    fn formats_growth_and_shrinking() {
+        assert_eq!(format_growth(Some(3 * GIB as i64)), "+3.0 GB");
+        assert_eq!(format_growth(Some(-(GIB as i64))), "−1.0 GB");
+        assert_eq!(format_growth(Some(1024)), "steady");
+        assert_eq!(format_growth(None), "–");
+    }
+
+    #[test]
+    fn formats_an_incident() {
+        let incident = PostMortem {
+            ended_at: "2026-12-07T15:42:00Z".to_string(),
+            pressure_level: PressureLevel::Critical,
+            window_seconds: 600,
+            grew: vec![GroupGrowth {
+                name: "DDEV & containers".to_string(),
+                footprint_bytes: 6 * GIB,
+                growth_bytes: 3 * GIB as i64,
+            }],
+        };
+        let out = format_incident(Some(&incident));
+        assert!(out
+            .starts_with("Last unclean shutdown: 2026-12-07T15:42:00Z (memory pressure critical)"));
+        assert!(out.contains("Grew in the 10 min before:"));
+        assert!(out.contains("DDEV & containers          +3.0 GB  now 6.0 GB"));
+    }
+
+    #[test]
+    fn says_so_when_no_incident_was_recorded() {
+        assert!(format_incident(None).starts_with("No unclean shutdown recorded."));
+    }
+
+    #[test]
+    fn build_action_poweroff_needs_no_target() {
         assert_eq!(
-            build_action("poweroff", None, None, None, &config).unwrap(),
-            Action::Poweroff
+            build_action("poweroff", None, &Config::default(), no_pids),
+            Ok(Action::Poweroff)
         );
     }
 
     #[test]
-    fn build_action_stop_backup_needs_no_target_or_report() {
-        let config = Config::default();
-        assert_eq!(
-            build_action("stop_backup", None, None, None, &config).unwrap(),
-            Action::StopBackup
-        );
-    }
-
-    #[test]
-    fn build_action_add_exclusions_uses_config_paths_without_a_report() {
+    fn build_action_add_exclusions_uses_config_paths() {
         let mut config = Config::default();
         config.watch.timemachine_exclusions = vec!["~/.orbstack".to_string()];
         assert_eq!(
-            build_action("add_exclusions", None, None, None, &config).unwrap(),
-            Action::AddExclusions(vec!["~/.orbstack".to_string()])
+            build_action("add_exclusions", None, &config, no_pids),
+            Ok(Action::AddExclusions(vec!["~/.orbstack".to_string()]))
         );
     }
 
     #[test]
     fn build_action_add_exclusions_errors_when_none_configured() {
-        let config = Config::default();
-        assert!(build_action("add_exclusions", None, None, None, &config).is_err());
+        assert!(build_action("add_exclusions", None, &Config::default(), no_pids).is_err());
     }
 
     #[test]
-    fn build_action_kill_orphaned_agents_collects_orphaned_pids() {
-        let mut report = sample_report(Vec::new());
-        report.processes.acp_agents = vec![
-            AcpAgent {
-                pid: 1,
-                etime_seconds: 0,
-                ide_version: "PhpStorm2025.3".to_string(),
-                orphaned: true,
-            },
-            AcpAgent {
-                pid: 2,
-                etime_seconds: 0,
-                ide_version: "PhpStorm2026.2".to_string(),
-                orphaned: false,
-            },
-        ];
-        let config = Config::default();
+    fn build_action_kill_orphaned_agents_uses_fresh_pids() {
         assert_eq!(
-            build_action("kill_orphaned_agents", None, Some(&report), None, &config).unwrap(),
-            Action::KillOrphanedAgents(vec![1])
+            build_action("kill_orphaned_agents", None, &Config::default(), || Ok(
+                vec![98823, 98824]
+            )),
+            Ok(Action::KillOrphanedAgents(vec![98823, 98824]))
         );
     }
 
     #[test]
     fn build_action_kill_orphaned_agents_errors_when_none_found() {
-        let report = sample_report(Vec::new());
-        let config = Config::default();
-        assert!(build_action("kill_orphaned_agents", None, Some(&report), None, &config).is_err());
-    }
-
-    #[test]
-    fn build_action_kill_orphaned_agents_errors_without_a_report() {
-        let config = Config::default();
-        assert!(build_action("kill_orphaned_agents", None, None, None, &config).is_err());
-    }
-
-    fn sample_process(pid: u32, cpu_percent: f64, etime_seconds: u64) -> ProcessEntry {
-        ProcessEntry {
-            pid,
-            ppid: 0,
-            etime_seconds,
-            cpu_percent,
-            rss_bytes: 0,
-            comm: "/usr/bin/stuck".to_string(),
-            command: "/usr/bin/stuck".to_string(),
-        }
-    }
-
-    #[test]
-    fn build_action_kill_runaway_processes_collects_runaway_pids() {
-        let processes = vec![
-            sample_process(4242, 750.0, 21 * 60),
-            sample_process(4243, 5.0, 21 * 60),
-        ];
-        let config = Config::default();
-        assert_eq!(
-            build_action(
-                "kill_runaway_processes",
-                None,
-                None,
-                Some(&processes),
-                &config
-            )
-            .unwrap(),
-            Action::KillRunawayProcesses(vec![4242])
-        );
-    }
-
-    #[test]
-    fn build_action_kill_runaway_processes_errors_when_none_found() {
-        let processes = vec![sample_process(1, 5.0, 20 * 60)];
-        let config = Config::default();
-        assert!(build_action(
-            "kill_runaway_processes",
-            None,
-            None,
-            Some(&processes),
-            &config
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn build_action_kill_runaway_processes_errors_without_a_process_list() {
-        let config = Config::default();
-        assert!(build_action("kill_runaway_processes", None, None, None, &config).is_err());
+        let err = build_action("kill_orphaned_agents", None, &Config::default(), || {
+            Ok(Vec::new())
+        })
+        .unwrap_err();
+        assert_eq!(err, "no orphaned ACP agents found");
     }
 
     #[test]
     fn build_action_stop_project_requires_target() {
-        let config = Config::default();
-        assert!(build_action("stop_project", None, None, None, &config).is_err());
+        assert!(build_action("stop_project", None, &Config::default(), no_pids).is_err());
         assert_eq!(
-            build_action("stop_project", Some("witte"), None, None, &config).unwrap(),
-            Action::StopProject("witte".to_string())
+            build_action("stop_project", Some("witte"), &Config::default(), no_pids),
+            Ok(Action::StopProject("witte".to_string()))
         );
     }
 
     #[test]
     fn build_action_kill_session_parses_pid() {
-        let config = Config::default();
-        assert!(build_action("kill_session", Some("not-a-pid"), None, None, &config).is_err());
         assert_eq!(
-            build_action("kill_session", Some("90548"), None, None, &config).unwrap(),
-            Action::KillSession(90548)
+            build_action("kill_session", Some("90548"), &Config::default(), no_pids),
+            Ok(Action::KillSession(90548))
         );
+        assert!(build_action("kill_session", Some("abc"), &Config::default(), no_pids).is_err());
     }
 
     #[test]
-    fn build_action_rejects_unknown_action() {
-        let config = Config::default();
-        assert!(build_action("launch_the_missiles", None, None, None, &config).is_err());
+    fn build_action_quit_app_requires_a_safe_target() {
+        assert_eq!(
+            build_action("quit_app", Some("Slack"), &Config::default(), no_pids),
+            Ok(Action::QuitApp("Slack".to_string()))
+        );
+        assert!(build_action("quit_app", None, &Config::default(), no_pids).is_err());
+        assert!(build_action("quit_app", Some("Finder"), &Config::default(), no_pids).is_err());
     }
 
     #[test]
-    fn build_action_prune_docker_images_needs_no_target_or_report() {
-        let config = Config::default();
-        assert_eq!(
-            build_action("prune_docker_images", None, None, None, &config).unwrap(),
-            Action::PruneDockerImages
-        );
+    fn build_action_rejects_removed_and_unknown_actions() {
+        for name in ["prune_docker_images", "kill_runaway_processes", "nope"] {
+            let err = build_action(name, None, &Config::default(), no_pids).unwrap_err();
+            assert!(err.starts_with("unknown action"), "{name}: {err}");
+        }
     }
 }
