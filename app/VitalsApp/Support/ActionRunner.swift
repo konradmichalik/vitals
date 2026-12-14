@@ -49,15 +49,12 @@ enum ActionRunner {
         return (knownInstallPaths + fromPath).filter { seen.insert($0).inserted }
     }
 
-    /// A finding's `actions` can include entries that aren't invokable
-    /// CLI actions at all (`list_running_projects`, `list_with_age` —
-    /// informational-only per §9's design), or that need a target this
-    /// app has no safe way to determine from a `Finding` alone
-    /// (`stop_project`, `kill_session`). Only the target-less real CLI
-    /// actions get a "Run" button; everything else is shown as plain text.
+    /// Actions a check's row can run without a target. The ones that
+    /// need a project, PID or app (`stop_project`, `kill_session`,
+    /// `quit_app`) come with that target already filled in on a group,
+    /// so they're offered there instead.
     static let runnableActions: Set<String> = [
         "poweroff", "stop_backup", "add_exclusions", "kill_orphaned_agents",
-        "prune_docker_images", "kill_runaway_processes",
     ]
 
     static func buildArguments(action: String, target: String?) -> [String] {

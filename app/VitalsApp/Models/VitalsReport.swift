@@ -1,175 +1,119 @@
 import Foundation
 
-/// Mirrors the §6 JSON contract emitted by `vitals-core` (see
-/// core/src/types.rs). Property names match the JSON's camelCase keys
-/// exactly, so no `CodingKeys` are needed.
+/// Mirrors the JSON contract emitted by `vitals-core` (see
+/// core/src/types.rs, schema version 4). Property names match the JSON's
+/// camelCase keys exactly, so no `CodingKeys` are needed.
 struct VitalsReport: Codable {
     let schemaVersion: UInt32
     let timestamp: String
-    let system: SystemInfo
-    let timeMachine: TimeMachineInfo
-    let ddev: DdevInfo
-    let docker: DockerInfo
-    let processes: ProcessesInfo
-    let findings: [Finding]
-}
-
-struct SystemInfo: Codable {
-    let uptimeSeconds: UInt64
-    let load: LoadAverage
-    let cores: CoreCount
+    /// False for the background poll: `checks` is nil and container
+    /// groups have no per-project parts.
+    let detailed: Bool
     let memory: MemoryInfo
-    let cpu: CpuUsage
+    /// Largest first.
+    let groups: [MemoryGroup]
+    /// Seconds of history behind `MemoryGroup.growthBytes`.
+    let historySeconds: UInt64
+    /// Alerts — the only findings that may notify.
+    let findings: [Finding]
+    /// Silent checks, nil when `detailed` is false.
+    let checks: [Finding]?
 }
 
-struct CpuUsage: Codable {
-    let userPercent: Double
-    let systemPercent: Double
-    let idlePercent: Double
-}
-
-struct LoadAverage: Codable {
-    let m1: Double
-    let m5: Double
-    let m15: Double
-}
-
-struct CoreCount: Codable {
-    let performance: UInt32
-    let efficiency: UInt32
-    let total: UInt32
-}
-
-enum PressureLevel: String, Codable, Equatable {
+enum PressureLevel: String, Codable, Equatable, Comparable {
     case normal
     case warn
     case critical
+
+    private var rank: Int {
+        switch self {
+        case .normal: return 0
+        case .warn: return 1
+        case .critical: return 2
+        }
+    }
+
+    static func < (lhs: PressureLevel, rhs: PressureLevel) -> Bool {
+        lhs.rank < rhs.rank
+    }
 }
 
 struct MemoryInfo: Codable {
     let pressureLevel: PressureLevel
-    let freePercent: UInt8
-    let usedPercent: UInt8
-    let pageSizeBytes: UInt64
+    let totalBytes: UInt64
+    let usedBytes: UInt64
     let compressorBytes: UInt64
     let swapUsedBytes: UInt64
-    let pageouts: UInt64
 }
 
-struct TimeMachineInfo: Codable {
-    let running: Bool
-    let phase: String?
-    let changedItemCount: UInt64?
-    let exclusions: [TmExclusion]
-}
+enum GroupKind: String, Codable {
+    case containers
+    case ide
+    case agent
+    case browser
+    case app
+    case system
 
-struct TmExclusion: Codable {
-    let path: String
-    let excluded: Bool
-}
-
-struct DdevInfo: Codable {
-    let running: [String]
-    let problems: [String]
-    let pausedCount: UInt32
-    let stoppedCount: UInt32
-}
-
-struct DockerInfo: Codable {
-    let containers: [DockerContainer]
-}
-
-struct DockerContainer: Codable, Identifiable {
-    let id: String
-    let name: String
-    let image: String
-    let cpuPercent: Double
-    let memBytes: UInt64
-    let ddevManaged: Bool
-    let ddevProject: String?
-    let composeProject: String?
-}
-
-struct ProcessesInfo: Codable {
-    let claudeSessions: [ClaudeSession]
-    let acpAgents: [AcpAgent]
-    let orbstack: OrbstackProcess?
-    let topByCpu: [TopProcess]
-}
-
-struct TopProcess: Codable, Identifiable {
-    let pid: UInt32
-    let name: String
-    let cpuPercent: Double
-
-    var id: UInt32 { pid }
-}
-
-struct ClaudeSession: Codable, Identifiable {
-    let pid: UInt32
-    let etimeSeconds: UInt64
-    let cpuPercent: Double
-    let rssBytes: UInt64
-    let kind: String
-    let version: String
-    let workingDirectory: String?
-
-    var id: UInt32 { pid }
-
-    /// Every session on a machine typically shares the same `version`,
-    /// so it doesn't tell parallel sessions apart the way their project
-    /// does — this falls back to the version only when no working
-    /// directory could be resolved at all.
-    var projectLabel: String {
-        guard let workingDirectory, let name = workingDirectory.split(separator: "/").last else {
-            return "v\(version)"
+    var symbolName: String {
+        switch self {
+        case .containers: return "shippingbox"
+        case .ide: return "chevron.left.forwardslash.chevron.right"
+        case .agent: return "sparkles"
+        case .browser: return "globe"
+        case .app: return "square.grid.2x2"
+        case .system: return "cpu"
         }
-        return String(name)
     }
 }
 
-struct ClaudeSessionGroup: Identifiable {
+/// Named `MemoryGroup` rather than `Group` so it doesn't shadow SwiftUI's
+/// `Group` anywhere in the app.
+struct MemoryGroup: Codable, Identifiable {
+    let id: String
+    let kind: GroupKind
+    let name: String
+    let detail: String?
+    let footprintBytes: UInt64
+    /// Change over the last 10 minutes; nil without enough history.
+    let growthBytes: Int64?
+    let processCount: UInt32
+    let action: GroupAction?
+    let parts: [GroupPart]
+}
+
+/// One `vitals --fix` invocation, with its target already resolved.
+struct GroupAction: Codable, Equatable {
+    let action: String
+    let target: String?
     let label: String
-    let count: Int
-    let longestEtimeSeconds: UInt64
-    let cpuPercent: Double
-
-    var id: String { label }
 }
 
-extension [ClaudeSession] {
-    /// Parallel sessions in the same project are common (multiple
-    /// terminal tabs on the same repo) and would otherwise repeat the
-    /// same project label as several indistinguishable rows.
-    func groupedByProject() -> [ClaudeSessionGroup] {
-        Dictionary(grouping: self, by: \.projectLabel)
-            .map { label, sessions in
-                ClaudeSessionGroup(
-                    label: label,
-                    count: sessions.count,
-                    longestEtimeSeconds: sessions.map(\.etimeSeconds).max() ?? 0,
-                    cpuPercent: sessions.reduce(0) { $0 + $1.cpuPercent }
-                )
-            }
-            .sorted { $0.cpuPercent != $1.cpuPercent ? $0.cpuPercent > $1.cpuPercent : $0.label < $1.label }
-    }
+struct GroupPart: Codable, Identifiable {
+    let name: String
+    let footprintBytes: UInt64
+    let action: GroupAction?
+
+    var id: String { name }
 }
 
-struct AcpAgent: Codable {
-    let pid: UInt32
-    let etimeSeconds: UInt64
-    let ideVersion: String
-    let orphaned: Bool
+/// What grew before the last unclean shutdown (see core/src/history.rs).
+struct PostMortem: Codable, Equatable {
+    let endedAt: String
+    let pressureLevel: PressureLevel
+    let windowSeconds: UInt64
+    let grew: [GroupGrowth]
 }
 
-struct OrbstackProcess: Codable {
-    let pid: UInt32
-    let cpuPercent: Double
-    let rssBytes: UInt64
+struct GroupGrowth: Codable, Equatable, Identifiable {
+    let name: String
+    let footprintBytes: UInt64
+    let growthBytes: Int64
+
+    var id: String { name }
 }
 
 /// Order matches `core/src/types.rs`'s derive(Ord) — declaration order
-/// info < warn < critical — so `max()` picks the right traffic-light color.
+/// info < warn < critical — so `max()` picks the right color.
 enum Severity: String, Codable, Comparable {
     case info
     case warn
@@ -193,17 +137,19 @@ struct Finding: Codable, Identifiable {
     let severity: Severity
     let message: String
     let actions: [String]
+    /// The group this finding is about. `var` so the memberwise
+    /// initializer defaults it to nil.
+    var group: String?
 
-    var id: String { rule }
+    /// Several `group_growth` findings fire at once, one per group, so
+    /// the rule alone isn't unique.
+    var id: String { group.map { "\(rule):\($0)" } ?? rule }
 }
 
 extension [Finding] {
-    /// `rules::evaluate` (core/src/rules.rs) emits findings in a fixed
-    /// rule order, not by severity — without this, a critical finding can
-    /// end up listed below several infos. `enumerated()` breaks ties by
-    /// original position so same-severity findings don't reshuffle
-    /// between refreshes. `Array.sorted` isn't guaranteed stable on its
-    /// own.
+    /// `enumerated()` breaks ties by original position so same-severity
+    /// findings don't reshuffle between refreshes. `Array.sorted` isn't
+    /// guaranteed stable on its own.
     func sortedBySeverity() -> [Finding] {
         enumerated()
             .sorted { lhs, rhs in
@@ -215,8 +161,8 @@ extension [Finding] {
     }
 }
 
-/// The `{"schemaVersion":...,"error":...}` shape `vitals_collect` returns
-/// on failure (see app/vitals-ffi/src/lib.rs's `error_json`).
+/// The `{"schemaVersion":...,"error":...}` shape the FFI returns on
+/// failure (see app/vitals-ffi/src/lib.rs's `error_json`).
 struct VitalsAPIError: Codable {
     let schemaVersion: UInt32
     let error: String

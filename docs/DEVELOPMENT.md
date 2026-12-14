@@ -2,12 +2,15 @@
 
 ## Workspace layout
 
-- `core/` — `vitals-core`, macOS-only. Probes shell out to system commands
-  (`sysctl`, `vm_stat`, `tmutil`, `ps`, `ddev`, `docker`); parsing pitfalls are
-  documented in each probe module's doc comment.
+- `core/` — `vitals-core`, macOS-only at runtime. Probes shell out to system
+  commands (`top`, `ps`, `sysctl`, `vm_stat`, `tmutil`, `ddev`, `docker`); parsing
+  pitfalls are documented in each probe module's doc comment. `groups.rs` folds the
+  process table into groups, `history.rs` keeps the last 30 minutes on disk, `rules.rs`
+  turns both into alerts and checks. Everything except the probes is pure and runs
+  (and is tested) on Linux too.
 - `cli/` — the `vitals` binary. Flag parsing and output formatting only; no probe
   logic lives here.
-- `app/` — SwiftUI menubar shell (v0.4). `app/vitals-ffi` (a root-workspace Cargo
+- `app/` — SwiftUI menubar shell. `app/vitals-ffi` (a root-workspace Cargo
   member) links `vitals-core` directly and exposes it to Swift via a C ABI, rather than
   shelling out to the `vitals` binary — avoids double parsing and binary path
   resolution. `app/VitalsApp` is the SwiftUI target; `app/VitalsAppTests` its XCTest
@@ -41,11 +44,10 @@ stalled OrbStack backend. If a probe needs two commands joined by ID (`docker.rs
 `ps`+`stats`, `processes.rs`'s two `ps` calls), parse each into its own small struct and
 merge afterwards rather than combining columns in one invocation.
 
-Don't assume one Docker subcommand's size format applies to another: `docker stats`
-labels sizes with proper IEC units (`MiB`/`GiB`), but `docker images`/`docker system df`
-use go-units' decimal-looking `MB`/`GB` labels with the *same* 1024 multiplier under the
-hood — two different suffix tables (`parse_docker_size` vs `parse_image_size` in
-`docker.rs`), not one shared parser.
+Memory per process comes from `top -l 1 -stats pid,mem` (`footprint.rs`), not from
+`ps`'s RSS: `top`'s MEM column is the physical footprint Activity Monitor shows, which
+includes compressed memory. RSS undercounts exactly the processes macOS has already
+squeezed into the compressor. If `top` fails, grouping falls back to RSS.
 
 ## JSON contract
 
@@ -53,87 +55,121 @@ hood — two different suffix tables (`parse_docker_size` vs `parse_image_size` 
 it on any breaking field change — the menubar app and any other consumer depend on
 this shape.
 
-## Rule engine
+## Groups and history
 
-Rules live in `core/src/rules.rs`. `evaluate(report, processes, config)` calls one
-function per rule (each `fn rule_name(...) -> Option<Finding>`) and collects whatever
-fires. `processes` carries the raw process table alongside the curated report because
-some rules (e.g. detecting an active Mutagen sync) need data that never makes it into
-the persisted §6 JSON contract. Add a new rule by writing another `fn -> Option<Finding>`,
-adding it to the array in `evaluate`, and a fixture-based test in the same file.
+`groups::build` walks each process's parent chain until something claims it: a confirmed
+Claude Code session (so an agent's MCP servers count toward the session, not the
+terminal hosting it), a PhpStorm ACP agent path (orphaned agents have `launchd` as their
+parent), or the outermost `.app` bundle in the executable path. Unclaimed processes are
+"system". Groups under 100 MB are folded into one `other` group. Each group carries at
+most one action (`stop_project`, `kill_session`, `kill_orphaned_agents`, `poweroff`,
+`quit_app`) with its target already filled in; browsers deliberately get none.
 
-`runaway_processes` scans that raw table for anything sustaining unusually high CPU
-(`thresholds.runaway_cpu_percent`/`runaway_min_minutes`, both deliberately high — `ps`'s
-`%CPU` is already a lifetime average, so a brief burst can't trigger it, but legitimately
-heavy tools like a `docker build` or video export still can; expect to tune these from
-real experience rather than trust the defaults blindly). Its classification predicate,
-`rules::is_runaway`, is `pub` and reused by the CLI's `--fix kill_runaway_processes`
-action-building (`cli/src/main.rs`) so a fresh process snapshot is re-classified with the
-exact same rule the finding used, rather than trusting a possibly-stale PID list.
+`history.rs` stores footprint per group id in
+`~/Library/Application Support/vitals/history.json`: samples at least 8 s apart, the
+last 30 minutes. Growth is the change from the oldest sample inside the last 10
+minutes; below one minute of history it stays `null` rather than being guessed. The
+file is written via a temporary file and rename, and a corrupt file starts a fresh
+history instead of failing the report.
+
+The app opens a session on launch and closes it on quit (`vitals_session_open` /
+`vitals_session_close`). A session still open at the next launch means the Mac froze,
+crashed or lost power; the samples before it become a `PostMortem` (what grew in the
+last 10 minutes), stored as `lastIncident` and shown by the app and `vitals --last`.
+The CLI never opens a session — on its own it can't tell a freeze from a normal quit.
+
+## Rules
+
+`core/src/rules.rs` has two kinds of finding:
+
+- **Alerts** (`rules::alerts`) may notify, so there are only two: `memory_pressure`
+  (echoes macOS's own pressure level and names the group that grew most) and
+  `group_growth` (one finding per group that grew more than
+  `thresholds.growth_warn_gb` in 10 minutes). Each carries the `group` it is about.
+- **Checks** (`rules::checks`) are silent, only computed in a detailed report:
+  `backup_scanning_container_data`, `backup_paths_not_excluded`,
+  `orphaned_acp_agents`, `ddev_project_problems`. They show as rows in the dropdown and
+  never notify.
+
+`rules.ignore` silences either kind. Add a rule as another `fn -> Option<Finding>` with
+a test in the same file; a contract test asserts every action a finding suggests is in
+`ACTION_NAMES`.
 
 ## Config
 
 `core/src/config.rs` loads `~/.vitals.toml`. All sections have `#[serde(default)]`, so
 a partial or missing file falls back to sane defaults (`Config::default()`) — never add
-a field without a default.
+a field without a default. Unknown keys are ignored, so configs written for the
+earlier 13-rule version (`load_warn_factor`, `runaway_cpu_percent`, …) keep loading.
 
 ## Actions
 
-`core/src/actions.rs` defines the `Action` enum from §9 and its `describe()` (pure,
+`core/src/actions.rs` defines the `Action` enum and its `describe()` (pure,
 used for `--dry-run` and confirmation prompts) and `execute()` (shells out for real).
 `ACTION_NAMES` in the same module is the canonical list of names `--fix` accepts; it
 backs both the CLI's unknown-action error message and a `rules.rs` contract test
-asserting no rule can advertise an action that doesn't exist (two once did, so following
-the tool's own advice failed with "unknown action"). Add a name there when adding a
-variant.
+asserting no rule can advertise an action that doesn't exist. Add a name there when
+adding a variant. `quit_app` interpolates the app name into AppleScript, so
+`Action::quit_app` refuses names containing `"` or `\` (and Finder) — the same check
+`groups.rs` uses before offering the action at all.
 The CLI (`cli/src/main.rs`) owns confirmation and `--target` parsing; `core` never
 prompts or reads stdin. `vitals --fix <action> --yes` skips the interactive y/N prompt
 — used by the menubar app after its own native confirmation dialog.
 
 ## Menubar app (app/)
 
-`app/vitals-ffi/src/lib.rs` exposes exactly two `#[no_mangle] extern "C"` functions:
-`vitals_collect()` (runs `report::collect` + `rules::evaluate`, returns the same JSON
-shape as `vitals --json`, including the `{"schemaVersion":...,"error":...}` failure
-form) and `vitals_free_string()` (the caller must free every string `vitals_collect`
-returns). `build.rs` runs `cbindgen` on every build, writing the header straight to
+`app/vitals-ffi/src/lib.rs` exposes:
+
+- `vitals_collect(detailed)` — `report::collect` in light or detailed mode, recording a
+  history sample; same JSON as `vitals --json`, including the
+  `{"schemaVersion":...,"error":...}` failure form.
+- `vitals_pressure_level()` — the macOS pressure level as `0`/`1`/`2` (`-1` if
+  unreadable); one `sysctl`, cheap enough to poll every 2 s.
+- `vitals_session_open()` / `vitals_session_close()` — session markers; open returns the
+  previous session's post-mortem or `null`.
+- `vitals_last_incident()` — the stored post-mortem or `null`.
+- `vitals_free_string()` — frees every string the others return.
+
+`build.rs` runs `cbindgen` on every build, writing the header straight to
 `VitalsApp/Bridge/vitals.h` — generated, gitignored, excluded from SwiftLint, never
 hand-edited.
 
 Swift-side structure:
-- `Models/VitalsReport.swift` — `Codable` structs mirroring the JSON contract 1:1
-  (property names match the JSON's camelCase keys, so no `CodingKeys` needed).
-- `Bridge/VitalsBridge.swift` — `collect()` calls the FFI; `decode(_:)` is the pure,
-  independently-testable JSON-handling half (tries `VitalsReport` first, falls back to
-  the API-error shape, then `.malformed`).
-- `Models/AppState.swift` — polls on an adaptive interval (`pollInterval(for:)`, pure:
-  30s green / 10s once any rule has fired, per §4's sampling notes). `@MainActor` on
-  the whole class means its pure static members must be marked `nonisolated` or Swift 6
-  strict concurrency won't let synchronous test code call them.
+- `Models/VitalsReport.swift` — `Codable` structs mirroring the JSON contract 1:1. The
+  group type is `MemoryGroup`, not `Group`, so it doesn't shadow SwiftUI's `Group`.
+- `Bridge/VitalsBridge.swift` — the FFI calls; `decode(_:)` and `decodeIncident(_:)`
+  are the pure, independently-testable JSON-handling half.
+- `Models/AppState.swift` — two loops: the pressure level every 2 s (a rise triggers an
+  immediate refresh) and a report every 10 s, light in the background and detailed
+  while the dropdown is open or the checks are older than five minutes
+  (`wantsDetail`, `pressureRose` — pure). `AppDelegate` calls `start()`/`stop()`; `init`
+  starts nothing, so the test host never opens a session. `@MainActor` on the whole
+  class means its pure static members must be `nonisolated` for synchronous tests.
+- `Support/Verdict.swift` — the sentence at the top of the dropdown and the group it
+  names, derived from the report alone.
+- `Support/ByteFormat.swift`, `Support/GroupTrend.swift` — number formatting and the
+  per-group footprint series the trend lines draw.
 - `Support/ActionRunner.swift` — `buildArguments(action:target:)` is pure (always
   appends `--yes`); `run()` shells out to the located `vitals` binary via `Process`.
-- `Support/TrafficLight.swift` — `from(findings:)` derives the icon color from the
-  highest-severity finding (green when none fire).
+- `Support/TrafficLight.swift` — derives the icon tint from the highest-severity alert
+  (no tint when none fire).
+- `Views/` — `MenubarView` switches between `OverviewScreen` (verdict with
+  `MemoryRing`, group list with `TrendLine`s, checks), `GroupScreen` and
+  `IncidentScreen`.
 
-Every pure function above (`decode`, `pollInterval`, `buildArguments`,
-`locateVitalsBinary`, `TrafficLight.from`, `Severity`'s `Comparable` conformance) has a
-matching XCTest in `VitalsAppTests/`, written and run RED-first the same way as the
-Rust side — write the test against a stubbed body, confirm it fails for the right
-reason, then implement. `xcodebuild -project VitalsApp.xcodeproj -scheme VitalsApp test`
+Every pure function above has a matching XCTest in `VitalsAppTests/` (shared builders
+in `Fixtures.swift`). `xcodebuild -project VitalsApp.xcodeproj -scheme VitalsApp test`
 (or `make test`) runs the suite; a plain build does not.
 
-`Support/FindingAlertTransition.swift` tracks a *severity per rule* between polls
-(`alertingSeverities(in:)` → `[String: Severity]`, `newlyAlerting(previous:current:)` —
-pure, tested); `AppState` notifies on the transition into warn *or* critical, never while
-one persists across the 10s alert-interval poll, and always updates its tracked map even
-with notifications turned off (otherwise re-enabling them later would treat every
-already-alerting finding as new). Severity is tracked rather than plain set membership
-because a rule escalating warn → critical is already in the previous set, so a
-membership-only diff would silently swallow the louder second notification. Info stays
-silent by design. `Support/AppNotifier.swift` is the untested `UNUserNotificationCenter`
-pass-through (real side effects, same rationale as `LaunchAtLogin`) and owns the
-`alertStorageKey` `@AppStorage` key; `Support/AppDelegate.swift` owns the permission
-request and delegate registration.
+`Support/FindingAlertTransition.swift` tracks a *severity per alert* (keyed by
+`Finding.id`, which includes the group for `group_growth`) between polls; `AppState`
+notifies on the transition into warn *or* critical, never while one persists, and
+always updates its tracked map even with notifications turned off (otherwise
+re-enabling them would treat every alert already firing as new). Checks never notify.
+`Support/AppNotifier.swift` is the untested `UNUserNotificationCenter` pass-through
+(real side effects, same rationale as `LaunchAtLogin`) and owns the `alertStorageKey`
+`@AppStorage` key; `Support/AppDelegate.swift` owns the permission request and
+delegate registration.
 
 ### Code signing without an Apple Developer account
 

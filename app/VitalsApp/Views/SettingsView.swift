@@ -46,7 +46,7 @@ struct GeneralTab: View {
                         launchAtLogin = LaunchAtLogin.isEnabled
                     }
                 }
-            Toggle("Notify on new warnings and critical findings", isOn: $notifyOnAlerts)
+            Toggle("Notify on memory pressure and fast growth", isOn: $notifyOnAlerts)
                 .onChange(of: notifyOnAlerts) { _, newValue in
                     if newValue {
                         AppNotifier.requestPermission()
@@ -58,7 +58,7 @@ struct GeneralTab: View {
             // would mean writing that file back out from Swift and
             // destroying the user's own comments, so this opens it
             // instead — seeding a fully commented template on first use.
-            LabeledContent("Rules & thresholds") {
+            LabeledContent("Threshold & rules") {
                 VStack(alignment: .leading, spacing: 4) {
                     Button("Edit ~/.vitals.toml…") { openConfiguration() }
                     if let configError {
@@ -93,7 +93,7 @@ struct AboutTab: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            Text("Vital signs of your local dev stack.")
+            Text("What is eating your Mac's memory, and is it growing?")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 

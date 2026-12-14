@@ -1,54 +1,35 @@
-//! JSON contract types (`vitals --json`). See concept doc §6 — this is the
+//! JSON contract types (`vitals --json`). This is the
 //! interface the menubar app and other consumers rely on, so any breaking
 //! change to a field must bump [`SCHEMA_VERSION`].
 
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
+/// What `vitals --json` and the menubar app read. Built around one
+/// question: which group is eating memory right now, and is it growing?
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VitalsReport {
     pub schema_version: u32,
     pub timestamp: String,
-    pub system: SystemInfo,
-    pub time_machine: TimeMachineInfo,
-    pub ddev: DdevInfo,
-    pub docker: DockerInfo,
-    pub processes: ProcessesInfo,
-    pub findings: Vec<Finding>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SystemInfo {
-    pub uptime_seconds: u64,
-    pub load: LoadAverage,
-    pub cores: CoreCount,
+    /// False for the cheap background poll, which skips `docker stats`,
+    /// `ddev list` and `tmutil` — so `checks` is `None` and container
+    /// groups carry no per-project parts.
+    pub detailed: bool,
     pub memory: MemoryInfo,
-    pub cpu: CpuUsage,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LoadAverage {
-    pub m1: f64,
-    pub m5: f64,
-    pub m15: f64,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CpuUsage {
-    pub user_percent: f64,
-    pub system_percent: f64,
-    pub idle_percent: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CoreCount {
-    pub performance: u32,
-    pub efficiency: u32,
-    pub total: u32,
+    /// Largest first. Groups under [`crate::groups::FOLD_BELOW_BYTES`]
+    /// are folded into one `other` group.
+    pub groups: Vec<Group>,
+    /// How many seconds of recorded history back `Group::growth_bytes`.
+    /// Growth stays `None` until there is at least a minute of it.
+    pub history_seconds: u64,
+    /// Alerts: memory pressure and group growth. The only findings that
+    /// may interrupt with a notification.
+    pub findings: Vec<Finding>,
+    /// Silent checks, shown as one line in the dropdown and never
+    /// notified. `None` when `detailed` is false.
+    pub checks: Option<Vec<Finding>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,19 +43,89 @@ pub enum PressureLevel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryInfo {
+    /// macOS's own scarcity signal. High "used" is normal on macOS (free
+    /// RAM doubles as file cache), so this, not a percentage, decides.
     pub pressure_level: PressureLevel,
-    pub free_percent: u8,
-    /// active + wired + compressed, as a percent of total — what other
-    /// memory tools (Activity Monitor, Stats) mean by "memory used".
-    /// `free_percent` alone reads as near-0% on any long-running Mac
-    /// (§7: unused RAM works as reclaimable disk cache, it isn't idle),
-    /// which looks like a red flag but isn't one — this is the number
-    /// worth actually displaying.
-    pub used_percent: u8,
-    pub page_size_bytes: u64,
+    pub total_bytes: u64,
+    /// active + wired + compressed, what Activity Monitor calls used.
+    pub used_bytes: u64,
     pub compressor_bytes: u64,
     pub swap_used_bytes: u64,
-    pub pageouts: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupKind {
+    /// The container VM (OrbStack, Docker Desktop) with DDEV inside it.
+    Containers,
+    Ide,
+    /// One Claude Code CLI session with everything it spawned.
+    Agent,
+    Browser,
+    App,
+    /// Processes owned by no app: kernel, daemons, XPC services.
+    System,
+}
+
+/// The units the dropdown lists: an app with all its helpers, one agent
+/// session with its child processes, the container VM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Group {
+    /// Stable across polls (`containers`, `app:PhpStorm`, `agent:40078`),
+    /// so history can follow a group over time.
+    pub id: String,
+    pub kind: GroupKind,
+    pub name: String,
+    pub detail: Option<String>,
+    /// Physical footprint summed over the group's processes.
+    pub footprint_bytes: u64,
+    /// Change over the last 10 minutes, `None` without enough history.
+    pub growth_bytes: Option<i64>,
+    pub process_count: u32,
+    pub action: Option<GroupAction>,
+    /// What the group is made of: the largest processes, or per-project
+    /// container memory in a detailed report.
+    pub parts: Vec<GroupPart>,
+}
+
+/// One `vitals --fix` invocation the dropdown can offer for a group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupAction {
+    pub action: String,
+    pub target: Option<String>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupPart {
+    pub name: String,
+    pub footprint_bytes: u64,
+    pub action: Option<GroupAction>,
+}
+
+/// What `vitals --last` and the app show after a session ended without a
+/// clean exit — the closest thing to "what was happening when it froze".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostMortem {
+    /// RFC 3339 time of the last sample before the session ended.
+    pub ended_at: String,
+    pub pressure_level: PressureLevel,
+    /// How much history before `ended_at` the growth figures cover.
+    pub window_seconds: u64,
+    /// Groups that grew in that window, largest growth first.
+    pub grew: Vec<GroupGrowth>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupGrowth {
+    pub name: String,
+    pub footprint_bytes: u64,
+    pub growth_bytes: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,14 +152,6 @@ pub struct DdevInfo {
     pub stopped_count: u32,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DockerInfo {
-    pub containers: Vec<DockerContainer>,
-    pub dangling_image_count: u32,
-    pub reclaimable_bytes: u64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DockerContainer {
@@ -124,26 +167,6 @@ pub struct DockerContainer {
     pub ddev_managed: bool,
     pub ddev_project: Option<String>,
     pub compose_project: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProcessesInfo {
-    pub claude_sessions: Vec<ClaudeSession>,
-    pub acp_agents: Vec<AcpAgent>,
-    pub orbstack: Option<OrbstackProcess>,
-    /// The processes actually driving current CPU usage — added so a
-    /// critical `load_status` finding isn't just a number with no way to
-    /// tell what's causing it.
-    pub top_by_cpu: Vec<TopProcess>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TopProcess {
-    pub pid: u32,
-    pub name: String,
-    pub cpu_percent: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,14 +193,6 @@ pub struct AcpAgent {
     pub orphaned: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrbstackProcess {
-    pub pid: u32,
-    pub cpu_percent: f64,
-    pub rss_bytes: u64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
@@ -192,4 +207,7 @@ pub struct Finding {
     pub severity: Severity,
     pub message: String,
     pub actions: Vec<String>,
+    /// The group this finding is about, so the app can open it. Several
+    /// `group_growth` findings can fire at once, one per group.
+    pub group: Option<String>,
 }

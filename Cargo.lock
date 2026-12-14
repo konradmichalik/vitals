@@ -543,6 +543,7 @@ name = "vitals-ffi"
 version = "0.1.0"
 dependencies = [
  "cbindgen",
+ "serde",
  "serde_json",
  "vitals-core",
 ]

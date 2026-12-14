@@ -14,9 +14,8 @@ pub const ACTION_NAMES: &[&str] = &[
     "stop_backup",
     "add_exclusions",
     "kill_orphaned_agents",
-    "kill_runaway_processes",
     "kill_session",
-    "prune_docker_images",
+    "quit_app",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,14 +25,10 @@ pub enum Action {
     StopBackup,
     AddExclusions(Vec<String>),
     KillOrphanedAgents(Vec<u32>),
-    KillRunawayProcesses(Vec<u32>),
     KillSession(u32),
-    /// Deliberately the conservative, non-`-a` prune: only removes
-    /// dangling (untagged) images no container still references, never
-    /// tagged-but-unused ones. Matches what `probes::docker::
-    /// dangling_images` actually measures, so the reclaimable figure a
-    /// finding reports and what this action frees stay honest.
-    PruneDockerImages,
+    /// A normal quit request, the same as Cmd-Q: the app gets to ask
+    /// about unsaved work. Never a signal.
+    QuitApp(String),
 }
 
 impl Action {
@@ -46,9 +41,8 @@ impl Action {
             Action::StopBackup => "tmutil stopbackup".to_string(),
             Action::AddExclusions(paths) => format!("tmutil addexclusion {}", paths.join(" ")),
             Action::KillOrphanedAgents(pids) => format!("kill {}", join_pids(pids)),
-            Action::KillRunawayProcesses(pids) => format!("kill {}", join_pids(pids)),
             Action::KillSession(pid) => format!("kill {pid}"),
-            Action::PruneDockerImages => "docker image prune -f".to_string(),
+            Action::QuitApp(app) => format!("osascript -e '{}'", quit_script(app)),
         }
     }
 
@@ -65,13 +59,24 @@ impl Action {
             Action::KillOrphanedAgents(pids) => pids
                 .iter()
                 .try_for_each(|&pid| terminate_with_escalation(pid)),
-            Action::KillRunawayProcesses(pids) => pids
-                .iter()
-                .try_for_each(|&pid| terminate_with_escalation(pid)),
             Action::KillSession(pid) => terminate_with_escalation(*pid),
-            Action::PruneDockerImages => shell::run("docker", &["image", "prune", "-f"]).map(drop),
+            Action::QuitApp(app) => shell::run("osascript", &["-e", &quit_script(app)]).map(drop),
         }
     }
+
+    /// `quit_app` interpolates the name into AppleScript, so a name that
+    /// could close the string literal is refused here rather than trusted.
+    pub fn quit_app(app: &str) -> Result<Action, String> {
+        if crate::groups::quit_target_is_safe(app) {
+            Ok(Action::QuitApp(app.to_string()))
+        } else {
+            Err(format!("refusing to quit `{app}`"))
+        }
+    }
+}
+
+fn quit_script(app: &str) -> String {
+    format!("tell application \"{app}\" to quit")
 }
 
 fn join_pids(pids: &[u32]) -> String {
@@ -131,21 +136,21 @@ mod tests {
     }
 
     #[test]
-    fn describes_kill_runaway_processes_with_all_pids() {
-        let action = Action::KillRunawayProcesses(vec![4242, 4243]);
-        assert_eq!(action.describe(), "kill 4242 4243");
-    }
-
-    #[test]
     fn describes_kill_session_with_single_pid() {
         assert_eq!(Action::KillSession(90548).describe(), "kill 90548");
     }
 
     #[test]
-    fn describes_prune_docker_images() {
+    fn describes_quit_app_as_a_normal_quit_request() {
         assert_eq!(
-            Action::PruneDockerImages.describe(),
-            "docker image prune -f"
+            Action::quit_app("Slack").unwrap().describe(),
+            "osascript -e 'tell application \"Slack\" to quit'"
         );
+    }
+
+    #[test]
+    fn refuses_a_name_that_would_break_out_of_the_applescript_string() {
+        assert!(Action::quit_app("Slack\" to do shell script \"rm -rf ~").is_err());
+        assert!(Action::quit_app("Finder").is_err());
     }
 }

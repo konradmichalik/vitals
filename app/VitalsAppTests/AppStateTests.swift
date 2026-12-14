@@ -2,69 +2,48 @@ import XCTest
 @testable import VitalsApp
 
 final class AppStateTests: XCTestCase {
-    private func makeReport(findings: [Finding]) -> VitalsReport {
-        VitalsReport(
-            schemaVersion: 1,
-            timestamp: "2026-08-12T09:52:00Z",
-            system: SystemInfo(
-                uptimeSeconds: 100,
-                load: LoadAverage(m1: 1, m5: 1, m15: 1),
-                cores: CoreCount(performance: 10, efficiency: 4, total: 14),
-                memory: MemoryInfo(
-                    pressureLevel: .normal,
-                    freePercent: 50,
-                    usedPercent: 50,
-                    pageSizeBytes: 16384,
-                    compressorBytes: 0,
-                    swapUsedBytes: 0,
-                    pageouts: 0
-                ),
-                cpu: CpuUsage(userPercent: 10, systemPercent: 5, idlePercent: 85)
-            ),
-            timeMachine: TimeMachineInfo(running: false, phase: nil, changedItemCount: nil, exclusions: []),
-            ddev: DdevInfo(running: [], problems: [], pausedCount: 0, stoppedCount: 0),
-            docker: DockerInfo(containers: []),
-            processes: ProcessesInfo(claudeSessions: [], acpAgents: [], orbstack: nil, topByCpu: []),
-            findings: findings
-        )
+    private let now = Date(timeIntervalSince1970: 1_000_000)
+
+    func testWantsDetailWhileTheDropdownIsOpen() {
+        XCTAssertTrue(AppState.wantsDetail(popoverOpen: true, lastChecksAt: now, now: now))
     }
 
-    func testUsesGreenIntervalWhenNoReportYet() {
-        XCTAssertEqual(AppState.pollInterval(for: nil), AppState.greenInterval)
+    func testWantsDetailBeforeTheFirstChecks() {
+        XCTAssertTrue(AppState.wantsDetail(popoverOpen: false, lastChecksAt: nil, now: now))
     }
 
-    func testUsesGreenIntervalWhenNoFindings() {
-        let report = makeReport(findings: [])
-        XCTAssertEqual(AppState.pollInterval(for: report), AppState.greenInterval)
+    /// `docker stats` and `ddev list` take seconds; in the background
+    /// they only run often enough to keep the silent checks current.
+    func testStaysLightInTheBackgroundWhileChecksAreFresh() {
+        let recent = now.addingTimeInterval(-60)
+        XCTAssertFalse(AppState.wantsDetail(popoverOpen: false, lastChecksAt: recent, now: now))
     }
 
-    /// Info findings are advisory and often permanent (uptime ballast,
-    /// unmanaged containers) — treating their mere existence as an alert
-    /// pinned the app to the 10s interval indefinitely while the menu bar
-    /// icon stayed green.
-    func testUsesGreenIntervalWhenOnlyInfoFindingsFired() {
-        let finding = Finding(rule: "uptime_ballast", severity: .info, message: "ballast", actions: [])
-        let report = makeReport(findings: [finding])
-        XCTAssertEqual(AppState.pollInterval(for: report), AppState.greenInterval)
+    func testWantsDetailOnceChecksAreStale() {
+        let stale = now.addingTimeInterval(-AppState.checksMaxAge)
+        XCTAssertTrue(AppState.wantsDetail(popoverOpen: false, lastChecksAt: stale, now: now))
     }
 
-    func testUsesAlertIntervalWhenAWarnFindingFired() {
-        let finding = Finding(rule: "memory_pressure", severity: .warn, message: "swap", actions: [])
-        let report = makeReport(findings: [finding])
-        XCTAssertEqual(AppState.pollInterval(for: report), AppState.alertInterval)
+    func testPressureRiseTriggersARefresh() {
+        XCTAssertTrue(AppState.pressureRose(from: .normal, to: .warn))
+        XCTAssertTrue(AppState.pressureRose(from: .warn, to: .critical))
     }
 
-    func testUsesAlertIntervalWhenACriticalFindingFired() {
-        let finding = Finding(rule: "load_status", severity: .critical, message: "load", actions: [])
-        let report = makeReport(findings: [finding])
-        XCTAssertEqual(AppState.pollInterval(for: report), AppState.alertInterval)
+    func testFallingOrSteadyPressureWaitsForTheNextPoll() {
+        XCTAssertFalse(AppState.pressureRose(from: .critical, to: .warn))
+        XCTAssertFalse(AppState.pressureRose(from: .warn, to: .warn))
     }
 
-    func testUsesAlertIntervalWhenInfoAndWarnFindingsMix() {
-        let report = makeReport(findings: [
-            Finding(rule: "uptime_ballast", severity: .info, message: "ballast", actions: []),
-            Finding(rule: "memory_pressure", severity: .warn, message: "swap", actions: []),
-        ])
-        XCTAssertEqual(AppState.pollInterval(for: report), AppState.alertInterval)
+    func testNoReportYetIsNotARise() {
+        XCTAssertFalse(AppState.pressureRose(from: nil, to: .critical))
+    }
+
+    func testNotificationTitlesNameTheKindOfAlert() {
+        let critical = Finding(rule: "memory_pressure", severity: .critical, message: "", actions: [])
+        let warning = Finding(rule: "memory_pressure", severity: .warn, message: "", actions: [])
+        let growth = Finding(rule: "group_growth", severity: .warn, message: "", actions: [], group: "app:PhpStorm")
+        XCTAssertEqual(AppState.notificationTitle(for: critical), "Memory pressure is critical")
+        XCTAssertEqual(AppState.notificationTitle(for: warning), "Memory is getting tight")
+        XCTAssertEqual(AppState.notificationTitle(for: growth), "Memory is growing fast")
     }
 }

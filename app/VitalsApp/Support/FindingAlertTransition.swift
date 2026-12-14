@@ -5,7 +5,8 @@ import Foundation
 /// single usage level to Vitals' potentially-*multiple* simultaneous
 /// findings.
 ///
-/// Tracks a severity per rule rather than plain set membership: warn is
+/// Keyed by `Finding.id` (the rule, plus the group for per-group alerts
+/// like `group_growth`). Tracks a severity per alert rather than plain set membership: warn is
 /// worth notifying about (it's the stage where steering back is still
 /// cheap), but a rule that later escalates warn → critical would already
 /// be in a membership-only set and so would never fire a second, louder
@@ -15,7 +16,7 @@ enum FindingAlertTransition {
     static func alertingSeverities(in findings: [Finding]) -> [String: Severity] {
         findings.reduce(into: [:]) { result, finding in
             guard finding.severity >= .warn else { return }
-            result[finding.rule] = finding.severity
+            result[finding.id] = finding.severity
         }
     }
 

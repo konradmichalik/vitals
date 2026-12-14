@@ -4,18 +4,11 @@ import SwiftUI
 import UserNotifications
 
 /// Owns the `NSStatusItem` directly via AppKit rather than SwiftUI's
-/// `MenuBarExtra`, because `MenuBarExtra`'s `label:` closure gets
-/// composited into a single `NSImage` for the real status item, and a
-/// template image is a pure alpha mask painted in one uniform color — it
-/// cannot show a neutral, OS-adaptive base icon next to a distinctly
-/// colored badge in the same image. Every attempt to fake that by
-/// disabling `isTemplate` and guessing the "right" neutral color
-/// ourselves (`NSApp.effectiveAppearance`, the raw `AppleInterfaceStyle`
-/// preference) rendered wrong against the real menu bar. Managing the
-/// status item ourselves lets the base icon stay a genuine template
-/// image (colored correctly by the OS, like every other menu bar icon)
-/// while the badge is a real, separate `NSView` layered on top — never
-/// part of the same image, so it's never subject to template masking.
+/// `MenuBarExtra`, so the popover's open/close can drive how detailed
+/// the polling is, and the icon can be tinted without losing its
+/// template rendering. The icon stays a template image (colored by the
+/// OS like every other menu bar icon) and only takes a tint while an
+/// alert is firing: amber for a warning, red for critical.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     @AppStorage(AppNotifier.alertStorageKey) private var notifyOnAlerts = true
@@ -23,9 +16,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     let appState = AppState()
 
     private var statusItem: NSStatusItem?
-    private var badgeView: NSView?
     private var popover: NSPopover?
     private var cancellable: AnyCancellable?
+    private var popoverObserver: NSObjectProtocol?
 
     /// `xcodebuild test` hosts the app in a process that UNUserNotificationCenter
     /// can't resolve a bundle identity for (it crashes with "could not
@@ -58,6 +51,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             AppNotifier.requestPermission()
         }
         setupStatusItem()
+        appState.start()
+    }
+
+    func applicationWillTerminate(_ notification: Foundation.Notification) {
+        guard !isRunningTests else { return }
+        appState.stop()
     }
 
     private func setupStatusItem() {
@@ -68,25 +67,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             button.image = icon
             button.action = #selector(toggleDropdown)
             button.target = self
-
-            // A manual frame here read `button.bounds` before the button
-            // had actually laid out to fit the new image, so the badge
-            // landed wherever that premature (near-zero) size implied —
-            // constraints resolve correctly regardless of when AppKit
-            // finishes that layout pass.
-            let diameter: CGFloat = 6
-            let badge = NSView()
-            badge.translatesAutoresizingMaskIntoConstraints = false
-            badge.wantsLayer = true
-            badge.layer?.cornerRadius = diameter / 2
-            button.addSubview(badge)
-            NSLayoutConstraint.activate([
-                badge.widthAnchor.constraint(equalToConstant: diameter),
-                badge.heightAnchor.constraint(equalToConstant: diameter),
-                badge.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -1),
-                badge.bottomAnchor.constraint(equalTo: button.bottomAnchor, constant: -1),
-            ])
-            badgeView = badge
         }
         statusItem = item
 
@@ -95,18 +75,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         popover.contentViewController = NSHostingController(rootView: MenubarView().environmentObject(appState))
         self.popover = popover
 
+        // `.transient` closes the popover on an outside click without
+        // going through `toggleDropdown`, so closing is observed here.
+        popoverObserver = NotificationCenter.default.addObserver(
+            forName: NSPopover.didCloseNotification, object: popover, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.appState.setPopoverOpen(false) }
+        }
+
         cancellable = appState.$report.sink { [weak self] report in
-            self?.updateBadge(for: report?.findings ?? [])
+            self?.updateIcon(for: report?.findings ?? [])
         }
     }
 
-    /// The dot only earns its keep as an interrupt for something worth
-    /// noticing — showing it green for the common "all clear" case just
-    /// added a permanent fixture next to the icon with nothing to say.
-    private func updateBadge(for findings: [Finding]) {
+    /// Neutral while nothing needs attention: the icon only speaks up
+    /// when an alert fires.
+    private func updateIcon(for findings: [Finding]) {
         let light = TrafficLight.from(findings: findings)
-        badgeView?.isHidden = light == .green
-        badgeView?.layer?.backgroundColor = NSColor(light.color).cgColor
+        statusItem?.button?.contentTintColor = light == .green ? nil : NSColor(light.color)
         statusItem?.button?.toolTip = TrafficLight.tooltip(for: findings)
     }
 
@@ -126,6 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             // hand.
             NSApp.activate(ignoringOtherApps: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            appState.setPopoverOpen(true)
         }
     }
 

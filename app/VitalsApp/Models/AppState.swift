@@ -1,104 +1,185 @@
 import SwiftUI
 
-/// Polls `vitals-ffi` on an adaptive interval (§4 sampling notes: 30s
-/// when green, 10s once a rule has fired) and republishes the result for
-/// SwiftUI. `pollInterval(for:)` is a pure function so the adaptive
-/// behavior is testable without a real timer.
+/// Polls `vitals-ffi` and republishes the result for SwiftUI.
+///
+/// Two loops:
+/// - every 2 s, the macOS pressure level alone (one `sysctl`). A rise
+///   triggers a full refresh right away instead of waiting for the next
+///   poll — a memory freeze can build up faster than 10 s.
+/// - every 10 s, a report. Light in the background (memory, processes,
+///   footprints); detailed (`docker stats`, `ddev list`, `tmutil`) only
+///   while the dropdown is open or the silent checks are older than
+///   five minutes.
+///
+/// The decisions are pure static functions so they're testable without
+/// a timer or the FFI.
 @MainActor
 final class AppState: ObservableObject {
     @Published private(set) var report: VitalsReport?
     @Published private(set) var lastError: VitalsCollectError?
     @Published private(set) var lastUpdated: Date?
-    @Published private(set) var history: [MetricSample] = []
+    /// Silent checks from the last detailed report — light reports carry
+    /// none, so they're kept here between detailed ones.
+    @Published private(set) var checks: [Finding] = []
+    @Published private(set) var trends: [String: [Double]] = [:]
+    /// The most recent unclean shutdown, if one was ever recorded.
+    @Published private(set) var incident: PostMortem?
 
     @AppStorage(AppNotifier.alertStorageKey) private var notifyOnAlerts = true
     private var lastAlertSeverities: [String: Severity] = [:]
     private var lastNotifiedAt: [String: Date] = [:]
+    private var lastChecksAt: Date?
+    private var popoverOpen = false
+    private var refreshing = false
+    private var pendingRefresh = false
     private var pollTask: Task<Void, Never>?
+    private var pressureTask: Task<Void, Never>?
 
-    nonisolated static let greenInterval: TimeInterval = 30
-    nonisolated static let alertInterval: TimeInterval = 10
-    /// How long a rule must stay quiet before it's allowed to notify
-    /// again — separate from the poll interval, since a finding
-    /// hovering right at its threshold can cross in and out every poll.
+    nonisolated static let pollInterval: TimeInterval = 10
+    nonisolated static let pressureInterval: TimeInterval = 2
+    nonisolated static let checksMaxAge: TimeInterval = 5 * 60
+    /// How long an alert must stay quiet before it may notify again, so
+    /// one hovering at its threshold doesn't notify on every crossing.
     nonisolated static let notificationCooldown: TimeInterval = 15 * 60
 
-    private let historyStore = MetricHistoryStore()
+    /// Starts the session and both loops. Called by `AppDelegate` once
+    /// launched — never from `init`, so the test host never opens a
+    /// session it would then leave looking like a crash.
+    func start() {
+        if let previous = VitalsBridge.openSession() {
+            incident = previous
+            notifyAboutIncident(previous)
+        } else {
+            incident = VitalsBridge.lastIncident()
+        }
+        pollTask = Task { [weak self] in await self?.pollLoop() }
+        pressureTask = Task { [weak self] in await self?.pressureLoop() }
+    }
 
-    init() {
-        history = historyStore.load()
-        pollTask = Task { [weak self] in
-            await self?.pollLoop()
+    /// Marks the session as ended on purpose, so the next launch doesn't
+    /// report this quit as an incident.
+    func stop() {
+        pollTask?.cancel()
+        pressureTask?.cancel()
+        VitalsBridge.closeSession()
+    }
+
+    func setPopoverOpen(_ open: Bool) {
+        popoverOpen = open
+        if open {
+            Task { await refresh() }
         }
     }
 
-    deinit {
-        pollTask?.cancel()
+    /// A request that arrives mid-refresh (the dropdown opening during a
+    /// background poll) runs once the current one finishes instead of
+    /// being dropped — otherwise the dropdown would sit on a light report
+    /// without container parts until the next poll.
+    func refresh() async {
+        guard !refreshing else {
+            pendingRefresh = true
+            return
+        }
+        refreshing = true
+        repeat {
+            pendingRefresh = false
+            await collectOnce()
+        } while pendingRefresh
+        refreshing = false
     }
 
-    func refresh() async {
+    private func collectOnce() async {
+        let detailed = Self.wantsDetail(popoverOpen: popoverOpen, lastChecksAt: lastChecksAt, now: Date())
         let result = await Task.detached(priority: .utility) {
-            VitalsBridge.collect()
+            VitalsBridge.collect(detailed: detailed)
         }.value
 
         switch result {
         case .success(let report):
             self.report = report
-            self.lastError = nil
-            history = MetricHistory.appending(.from(report: report), to: history)
-            historyStore.save(history)
-            notifyAboutNewAlertingFindings(in: report.findings)
+            lastError = nil
+            trends = GroupTrend.appending(report.groups, to: trends)
+            if let checks = report.checks {
+                self.checks = checks
+                lastChecksAt = Date()
+            }
+            notifyAboutNewAlerts(in: report)
         case .failure(let error):
-            self.lastError = error
+            lastError = error
         }
         lastUpdated = Date()
     }
 
-    /// `lastAlertSeverities` is updated unconditionally, even with
-    /// notifications turned off — otherwise turning them on later would
-    /// treat every already-alerting finding as new and fire a
-    /// notification storm for state that isn't actually new.
-    private func notifyAboutNewAlertingFindings(in findings: [Finding]) {
-        let current = FindingAlertTransition.alertingSeverities(in: findings)
-        let newlyAlerting = FindingAlertTransition.newlyAlerting(
-            previous: lastAlertSeverities,
-            current: current
-        )
+    nonisolated static func wantsDetail(popoverOpen: Bool, lastChecksAt: Date?, now: Date) -> Bool {
+        guard !popoverOpen else { return true }
+        guard let lastChecksAt else { return true }
+        return now.timeIntervalSince(lastChecksAt) >= checksMaxAge
+    }
+
+    /// Only a rise is urgent: a falling level is picked up by the next
+    /// regular poll.
+    nonisolated static func pressureRose(from previous: PressureLevel?, to current: PressureLevel) -> Bool {
+        guard let previous else { return false }
+        return current > previous
+    }
+
+    /// `lastAlertSeverities` is updated even with notifications off —
+    /// otherwise turning them on later would treat every alert that's
+    /// already firing as new.
+    private func notifyAboutNewAlerts(in report: VitalsReport) {
+        let current = FindingAlertTransition.alertingSeverities(in: report.findings)
+        let newlyAlerting = FindingAlertTransition.newlyAlerting(previous: lastAlertSeverities, current: current)
         lastAlertSeverities = current
 
         guard notifyOnAlerts else { return }
         let now = Date()
-        for rule in newlyAlerting {
-            guard let finding = findings.first(where: { $0.rule == rule }) else { continue }
+        for id in newlyAlerting {
+            guard let finding = report.findings.first(where: { $0.id == id }) else { continue }
             guard FindingAlertTransition.shouldNotify(
-                rule: rule, now: now, lastNotifiedAt: lastNotifiedAt, cooldown: Self.notificationCooldown
+                rule: id, now: now, lastNotifiedAt: lastNotifiedAt, cooldown: Self.notificationCooldown
             ) else { continue }
-            lastNotifiedAt[rule] = now
+            lastNotifiedAt[id] = now
 
             let isCritical = finding.severity == .critical
-            let title = isCritical ? "Vitals — critical" : "Vitals — warning"
-            AppNotifier.notify(id: rule, title: title, body: finding.message, kind: isCritical ? .critical : .warning)
+            AppNotifier.notify(
+                id: id,
+                title: Self.notificationTitle(for: finding),
+                body: finding.message,
+                kind: isCritical ? .critical : .warning
+            )
         }
     }
 
-    /// Keyed on severity, not on findings merely existing: info findings
-    /// are advisory and frequently permanent (accumulated ballast,
-    /// unmanaged containers), so counting them as "something is firing"
-    /// pinned the app to the 10s interval forever while the menu bar icon
-    /// sat green — polling a monitoring tool three times as often as
-    /// needed is exactly the load it exists to prevent.
-    nonisolated static func pollInterval(for report: VitalsReport?) -> TimeInterval {
-        guard let report, report.findings.contains(where: { $0.severity >= .warn }) else {
-            return greenInterval
+    nonisolated static func notificationTitle(for finding: Finding) -> String {
+        switch (finding.rule, finding.severity) {
+        case ("memory_pressure", .critical): return "Memory pressure is critical"
+        case ("memory_pressure", _): return "Memory is getting tight"
+        default: return "Memory is growing fast"
         }
-        return alertInterval
+    }
+
+    private func notifyAboutIncident(_ incident: PostMortem) {
+        guard notifyOnAlerts else { return }
+        let body = incident.grew.first.map {
+            "\($0.name) grew by \(ByteFormat.gb(UInt64(max(0, $0.growthBytes)))) in the minutes before. Open Vitals for details."
+        } ?? "Open Vitals to see what was running."
+        AppNotifier.notify(id: "incident", title: "Your Mac stopped unexpectedly", body: body, kind: .warning)
     }
 
     private func pollLoop() async {
         while !Task.isCancelled {
             await refresh()
-            let seconds = Self.pollInterval(for: report)
-            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(Self.pollInterval * 1_000_000_000))
+        }
+    }
+
+    private func pressureLoop() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: UInt64(Self.pressureInterval * 1_000_000_000))
+            let level = await Task.detached(priority: .utility) { VitalsBridge.pressureLevel() }.value
+            if let level, Self.pressureRose(from: report?.memory.pressureLevel, to: level) {
+                await refresh()
+            }
         }
     }
 }

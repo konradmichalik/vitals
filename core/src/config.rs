@@ -20,10 +20,8 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct RulesConfig {
-    /// Rule names to suppress entirely. Raising a threshold could only
-    /// ever mute rules that *have* one — `unmanaged_docker_containers`
-    /// and friends had no way to be silenced at all, so a rule that
-    /// misfires on one machine stayed permanently in the way.
+    /// Rule names to suppress entirely, alerts and checks alike — the
+    /// way to silence a rule that misfires on one machine.
     pub ignore: Vec<String>,
 }
 
@@ -39,57 +37,21 @@ pub struct IdeConfig {
     pub retired_versions: Vec<String>,
 }
 
+/// One threshold: how much a group may grow within 10 minutes before
+/// that alone raises an alert. Memory pressure needs none, macOS decides
+/// it. Keys from earlier versions (`load_warn_factor`,
+/// `runaway_cpu_percent`, ...) are still accepted and ignored, so an old
+/// `~/.vitals.toml` keeps loading.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Thresholds {
-    pub load_warn_factor: f64,
-    pub load_critical_factor: f64,
-    pub compressor_warn_gb: f64,
-    pub uptime_warn_days: f64,
-    pub stale_session_days: f64,
-    pub changed_items_warn: u64,
-    pub docker_reclaimable_warn_gb: f64,
-    /// 700% = sustained across 7 full cores. Deliberately very high:
-    /// legitimate heavy work (a `docker build`, video export, OrbStack
-    /// itself under real container load) routinely sustains several
-    /// cores' worth of CPU for a while — confirmed live during
-    /// development, where a lower default flagged OrbStack's own helper
-    /// process under normal DDEV usage. `ps`'s `%CPU` is already a
-    /// lifetime average, not an instant snapshot, so a process only
-    /// reads this high if it's genuinely been busy nearly the whole time
-    /// it's been measured over.
-    pub runaway_cpu_percent: f64,
-    /// Paired with `runaway_cpu_percent` so a brief startup burst (e.g. a
-    /// build tool maxing out cores for its first minute) doesn't count —
-    /// only sustained load past this age does.
-    pub runaway_min_minutes: f64,
-    /// OrbStack's aggregate CPU above which `container_load` treats the
-    /// container runtime as the thing driving high load. 200% = two full
-    /// cores' worth.
-    pub orbstack_cpu_percent: f64,
-    /// CPU above which a `mutagen` process counts as actively syncing
-    /// rather than idling in the background.
-    pub mutagen_cpu_percent: f64,
-    /// How many ACP agents may run before the count alone reads as a
-    /// leak, independent of whether any is actually orphaned.
-    pub acp_agent_warn_count: usize,
+    pub growth_warn_gb: f64,
 }
 
 impl Default for Thresholds {
     fn default() -> Self {
         Self {
-            load_warn_factor: 1.0,
-            load_critical_factor: 1.5,
-            compressor_warn_gb: 8.0,
-            uptime_warn_days: 7.0,
-            stale_session_days: 3.0,
-            changed_items_warn: 20_000,
-            docker_reclaimable_warn_gb: 5.0,
-            runaway_cpu_percent: 700.0,
-            runaway_min_minutes: 20.0,
-            orbstack_cpu_percent: 200.0,
-            mutagen_cpu_percent: 20.0,
-            acp_agent_warn_count: 3,
+            growth_warn_gb: 2.0,
         }
     }
 }
@@ -148,39 +110,8 @@ mod tests {
         assert_eq!(config, Config::default());
     }
 
-    /// Pins the TOML surface for the settings added alongside the rule
-    /// ignore list — these key names are what users write by hand, so a
-    /// rename is a breaking change and should fail loudly here.
-    #[test]
-    fn parses_rule_ignores_and_the_formerly_hardcoded_thresholds() {
-        let toml_str = r#"
-[rules]
-ignore = ["unmanaged_docker_containers", "uptime_ballast"]
-
-[thresholds]
-orbstack_cpu_percent = 150
-mutagen_cpu_percent = 5
-acp_agent_warn_count = 6
-"#;
-        let config = parse(toml_str, Path::new("test.toml")).unwrap();
-
-        assert_eq!(
-            config.rules.ignore,
-            vec![
-                "unmanaged_docker_containers".to_string(),
-                "uptime_ballast".to_string()
-            ]
-        );
-        assert_eq!(config.thresholds.orbstack_cpu_percent, 150.0);
-        assert_eq!(config.thresholds.mutagen_cpu_percent, 5.0);
-        assert_eq!(config.thresholds.acp_agent_warn_count, 6);
-        // Untouched thresholds must still fall back to their defaults.
-        assert_eq!(
-            config.thresholds.runaway_cpu_percent,
-            Thresholds::default().runaway_cpu_percent
-        );
-    }
-
+    /// Pins the TOML surface: these key names are what users write by
+    /// hand, so a rename is a breaking change and should fail loudly here.
     #[test]
     fn parses_full_example_config() {
         let toml_str = r#"
@@ -191,15 +122,10 @@ timemachine_exclusions = ["~/.orbstack", "~/.ddev"]
 retired_versions = ["PhpStorm2026.1"]
 
 [thresholds]
-load_warn_factor = 1.0
-load_critical_factor = 1.5
-compressor_warn_gb = 8
-uptime_warn_days = 7
-stale_session_days = 3
-changed_items_warn = 20000
-docker_reclaimable_warn_gb = 10
-runaway_cpu_percent = 400
-runaway_min_minutes = 15
+growth_warn_gb = 3
+
+[rules]
+ignore = ["group_growth"]
 
 [actions]
 require_confirmation = true
@@ -213,11 +139,23 @@ require_confirmation = true
             config.ide.retired_versions,
             vec!["PhpStorm2026.1".to_string()]
         );
-        assert_eq!(config.thresholds.changed_items_warn, 20_000);
-        assert_eq!(config.thresholds.docker_reclaimable_warn_gb, 10.0);
-        assert_eq!(config.thresholds.runaway_cpu_percent, 400.0);
-        assert_eq!(config.thresholds.runaway_min_minutes, 15.0);
+        assert_eq!(config.thresholds.growth_warn_gb, 3.0);
+        assert_eq!(config.rules.ignore, vec!["group_growth".to_string()]);
         assert!(config.actions.require_confirmation);
+    }
+
+    /// Configs written for the 13-rule version must keep loading: their
+    /// removed thresholds are ignored, not rejected.
+    #[test]
+    fn ignores_thresholds_from_earlier_versions() {
+        let toml_str = r#"
+[thresholds]
+load_warn_factor = 1.0
+runaway_cpu_percent = 400
+orbstack_cpu_percent = 150
+"#;
+        let config = parse(toml_str, Path::new("test.toml")).unwrap();
+        assert_eq!(config.thresholds, Thresholds::default());
     }
 
     #[test]

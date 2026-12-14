@@ -23,7 +23,7 @@ final class TrafficLightTests: XCTestCase {
     /// Info-only findings count as "nothing to act on" for the overall
     /// badge — only warn/critical actually escalate it away from green.
     /// The findings list itself still shows each one with its own blue
-    /// `info` badge (SeverityBadge), so the detail isn't lost — this is
+    /// `info` row in the checks list, so the detail isn't lost — this is
     /// specifically about the at-a-glance summary color.
     func testGreenWhenOnlyInfoFindings() {
         let findings = [finding(.info), finding(.info)]
@@ -31,33 +31,33 @@ final class TrafficLightTests: XCTestCase {
     }
 
     func testTooltipForNoFindings() {
-        XCTAssertEqual(TrafficLight.tooltip(for: []), "Vitals — all clear")
+        XCTAssertEqual(TrafficLight.tooltip(for: []), "Vitals — all calm")
     }
 
     func testTooltipCountsFindingsAndNamesHighestSeverity() {
         let findings = [finding(.info), finding(.warn)]
-        XCTAssertEqual(TrafficLight.tooltip(for: findings), "Vitals — 2 finding(s), highest: warning")
+        XCTAssertEqual(TrafficLight.tooltip(for: findings), "Vitals — 2 alert(s), highest: warning")
     }
 
     func testTooltipNamesCriticalAsHighest() {
         let findings = [finding(.info), finding(.critical)]
-        XCTAssertEqual(TrafficLight.tooltip(for: findings), "Vitals — 2 finding(s), highest: critical")
+        XCTAssertEqual(TrafficLight.tooltip(for: findings), "Vitals — 2 alert(s), highest: critical")
     }
 
     func testTooltipNamesInfoAsHighestWhenOnlyInfoFindings() {
         let findings = [finding(.info)]
-        XCTAssertEqual(TrafficLight.tooltip(for: findings), "Vitals — 1 finding(s), highest: info")
+        XCTAssertEqual(TrafficLight.tooltip(for: findings), "Vitals — 1 alert(s), highest: info")
     }
 
     func testStatusLabelForNoFindings() {
-        XCTAssertEqual(TrafficLight.statusLabel(for: []), "All clear")
+        XCTAssertEqual(TrafficLight.statusLabel(for: []), "All calm")
     }
 
     func testStatusLabelForOneFinding() {
-        XCTAssertEqual(TrafficLight.statusLabel(for: [finding(.warn)]), "1 finding")
+        XCTAssertEqual(TrafficLight.statusLabel(for: [finding(.warn)]), "1 alert")
     }
 
     func testStatusLabelForMultipleFindingsIsPlural() {
-        XCTAssertEqual(TrafficLight.statusLabel(for: [finding(.warn), finding(.info)]), "2 findings")
+        XCTAssertEqual(TrafficLight.statusLabel(for: [finding(.warn), finding(.info)]), "2 alerts")
     }
 }

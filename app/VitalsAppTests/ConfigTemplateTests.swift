@@ -9,26 +9,20 @@ final class ConfigTemplateTests: XCTestCase {
         XCTAssertTrue(contents.contains("[actions]"))
     }
 
-    /// The whole point of the template is discoverability — every knob
-    /// the rule engine reads should be visible (commented out) rather
-    /// than something you only learn about from the source.
-    func testTemplateDocumentsEveryThresholdKey() {
-        let keys = [
-            "load_warn_factor",
-            "load_critical_factor",
-            "compressor_warn_gb",
-            "uptime_warn_days",
-            "stale_session_days",
-            "changed_items_warn",
-            "docker_reclaimable_warn_gb",
-            "runaway_cpu_percent",
-            "runaway_min_minutes",
-            "orbstack_cpu_percent",
-            "mutagen_cpu_percent",
-            "acp_agent_warn_count",
-        ]
+    /// Every knob the core reads should be visible (commented out)
+    /// rather than something you only learn about from the source.
+    func testTemplateDocumentsEveryKey() {
+        let keys = ["growth_warn_gb", "ignore", "timemachine_exclusions", "retired_versions", "require_confirmation"]
         for key in keys {
             XCTAssertTrue(ConfigTemplate.contents.contains(key), "template is missing \(key)")
+        }
+    }
+
+    /// The removed thresholds would be silently ignored by the core, so
+    /// the template must not suggest they still do something.
+    func testTemplateNoLongerMentionsRemovedThresholds() {
+        for key in ["load_warn_factor", "runaway_cpu_percent", "orbstack_cpu_percent", "docker_reclaimable_warn_gb"] {
+            XCTAssertFalse(ConfigTemplate.contents.contains(key), "template still mentions \(key)")
         }
     }
 
